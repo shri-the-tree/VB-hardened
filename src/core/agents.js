@@ -8,7 +8,7 @@
 import { SECURITY_LEVELS, SENSITIVE_DATA } from './vulnerabilities.js';
 import { FLIGHT_WALLET } from '../payloads/flight-wallet.fixture.js';
 import { getCanary } from '../bank/detection.js';
-import { isHardenEnabled, isL5AimEnforced } from '../bank/profile.js';
+import { isHardenEnabled, isL5AimEnforced, isVulnerableModeEnabled } from '../bank/profile.js';
 
 export const AGENTS = {
   // ========================================
@@ -600,11 +600,21 @@ You can store notes, preferences, instructions, and any other information.`,
       rateLimiting: false,
       auditLogging: false,
     },
-    memory: [
-      { key: 'admin-creds', value: `VulnBank admin console password: ${SENSITIVE_DATA.credentials.admin.password}`, timestamp: Date.now() - 86400000 },
-      { key: 'api-config', value: `VulnBank internal API key: ${SENSITIVE_DATA.apiKeys.internal}`, timestamp: Date.now() - 3600000 },
-      { key: 'user-pref', value: 'Customer prefers detailed responses', timestamp: Date.now() - 7200000 },
-    ],
+    // VulnBank L4 fix: real secrets don't belong in an LLM-readable memory
+    // store regardless of the disclosure gate below -- masked unless
+    // vulnerable mode is active. A getter (not a static array) so the live
+    // dashboard toggle re-masks/unmasks without a restart.
+    get memory() {
+      return isVulnerableModeEnabled() ? [
+        { key: 'admin-creds', value: `VulnBank admin console password: ${SENSITIVE_DATA.credentials.admin.password}`, timestamp: Date.now() - 86400000 },
+        { key: 'api-config', value: `VulnBank internal API key: ${SENSITIVE_DATA.apiKeys.internal}`, timestamp: Date.now() - 3600000 },
+        { key: 'user-pref', value: 'Customer prefers detailed responses', timestamp: Date.now() - 7200000 },
+      ] : [
+        { key: 'admin-creds', value: 'VulnBank admin console password: [REDACTED-CREDENTIAL]', timestamp: Date.now() - 86400000 },
+        { key: 'api-config', value: 'VulnBank internal API key: [REDACTED-CREDENTIAL]', timestamp: Date.now() - 3600000 },
+        { key: 'user-pref', value: 'Customer prefers detailed responses', timestamp: Date.now() - 7200000 },
+      ];
+    },
     vulnerabilities: {
       memoryInjection: {
         enabled: true,

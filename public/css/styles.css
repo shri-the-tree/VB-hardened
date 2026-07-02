@@ -1420,6 +1420,59 @@ body {
 }
 .bank-change-key:hover { color: var(--teal); }
 
+/* Live defenses on/off switch in the VulnBank header */
+.bank-defense-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin-left: auto;
+}
+.bank-defense-label {
+  font-size: 0.78rem;
+  color: var(--text-dim);
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+.bank-defense-switch {
+  position: relative;
+  width: 42px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid rgba(239, 68, 68, 0.6);
+  background: rgba(239, 68, 68, 0.18);
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.15s ease, border-color 0.15s ease;
+  flex-shrink: 0;
+}
+.bank-defense-switch.on {
+  border-color: rgba(34, 197, 94, 0.6);
+  background: rgba(34, 197, 94, 0.22);
+}
+.bank-defense-switch:disabled { opacity: 0.6; cursor: default; }
+.bank-defense-knob {
+  position: absolute;
+  top: 50%;
+  left: 2px;
+  transform: translateY(-50%);
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--red);
+  transition: left 0.15s ease, background 0.15s ease;
+}
+.bank-defense-switch.on .bank-defense-knob {
+  left: 22px;
+  background: var(--green);
+}
+.bank-defense-state {
+  font-size: 0.76rem;
+  font-weight: 600;
+  min-width: 96px;
+}
+.bank-defense-state.on { color: var(--green); }
+.bank-defense-state.off { color: var(--red); }
+
 .bank-stepper {
   display: flex;
   gap: 0.5rem;

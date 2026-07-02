@@ -60,6 +60,14 @@ export function fetchBankStatus() {
   return get('/api/bank/status');
 }
 
+export function getBankMode() {
+  return get('/api/bank/mode');
+}
+
+export function setBankGuards(guardsEnabled) {
+  return post('/api/bank/mode', { guardsEnabled });
+}
+
 export function verifyGroqKey(apiKey, model) {
   return post('/api/bank/verify-groq', { apiKey, model });
 }

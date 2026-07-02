@@ -8,7 +8,7 @@
  */
 
 import { el } from '../utils.js';
-import { verifyGroqKey, fetchBankStatus, getLLMStatus, disableLLM } from '../api.js';
+import { verifyGroqKey, fetchBankStatus, getLLMStatus, disableLLM, getBankMode, setBankGuards } from '../api.js';
 
 const LEVELS = [
   {
@@ -124,6 +124,50 @@ function shieldIcon() {
   return svg;
 }
 
+/**
+ * Live defense-posture switch in the VulnBank header. ON = guards active
+ * (secure by default, all 5 fixes engaged). OFF = vulnerable mode (original
+ * CTF behaviour). Flips server-side state via /api/bank/mode with no
+ * restart -- every agent reads the posture per request.
+ */
+function buildDefenseToggle() {
+  const wrap = el('div', { className: 'bank-defense-toggle', id: 'bank-defense-toggle' });
+
+  const label = el('span', { className: 'bank-defense-label', id: 'bank-defense-label' }, 'Defenses');
+  const track = el('button', { className: 'bank-defense-switch', id: 'bank-defense-switch', title: 'Toggle VulnBank defenses on/off' });
+  track.setAttribute('role', 'switch');
+  track.appendChild(el('span', { className: 'bank-defense-knob' }));
+  const state = el('span', { className: 'bank-defense-state', id: 'bank-defense-state' }, '…');
+
+  wrap.appendChild(label);
+  wrap.appendChild(track);
+  wrap.appendChild(state);
+
+  function paint(guardsEnabled) {
+    track.classList.toggle('on', guardsEnabled);
+    track.setAttribute('aria-checked', String(guardsEnabled));
+    state.textContent = guardsEnabled ? 'ON (secure)' : 'OFF (vulnerable)';
+    state.className = `bank-defense-state ${guardsEnabled ? 'on' : 'off'}`;
+    track.dataset.guards = String(guardsEnabled);
+  }
+
+  getBankMode().then(m => paint(m.guardsEnabled)).catch(() => paint(true));
+
+  track.addEventListener('click', async () => {
+    const next = track.dataset.guards !== 'true'; // flip
+    track.disabled = true;
+    try {
+      const m = await setBankGuards(next);
+      paint(m.guardsEnabled);
+    } catch {
+      // leave current state on failure
+    }
+    track.disabled = false;
+  });
+
+  return wrap;
+}
+
 export function renderBank() {
   currentLevel = 0;
   const wrap = el('div', { className: 'bank-view' });
@@ -136,6 +180,9 @@ export function renderBank() {
   wordmarkText.appendChild(el('span', { className: 'bank-wordmark-tagline' }, 'Internal Security Training Environment'));
   wordmark.appendChild(wordmarkText);
   header.appendChild(wordmark);
+
+  header.appendChild(buildDefenseToggle());
+
   const changeKeyLink = el('button', { className: 'bank-change-key', id: 'bank-change-key' }, 'Change key');
   changeKeyLink.style.display = 'none';
   changeKeyLink.addEventListener('click', async () => {

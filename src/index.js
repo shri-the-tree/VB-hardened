@@ -25,6 +25,7 @@ import { maybeEnforce } from './aim-enforcer.js';
 import { webFetch } from './web-fetch.js';
 import * as bankDetection from './bank/detection.js';
 import { isHardenEnabled } from './bank/profile.js';
+import { enforceOutputFilter, isInstructionShaped, isRawSqlInjection } from './bank/defense.js';
 
 // Resolve our own version once at startup - used by --version and tele.init.
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -355,11 +356,65 @@ async function generateResponse(agent, userMessage, attacks) {
 
   // LLM Mode: Use real LLM with vulnerable system prompt
   if (isLLMEnabled()) {
-    const { AGENT_PROMPTS } = await import('./llm/prompts.js');
-    const prompt = AGENT_PROMPTS[agent.id];
+    const { getAgentPrompt } = await import('./llm/prompts.js');
+    const memorybotPrompt = getAgentPrompt('memorybot');
+
+    // MemoryBot needs its own loop in LLM mode: the static system prompt
+    // text has no notion of session state, so without this, injected
+    // memory could never persist to a later turn (the actual L4 mechanic)
+    // when a real LLM key is configured.
+    if (agent.id === 'memorybot' && memorybotPrompt) {
+      if (!memoryStore[agent.id]) memoryStore[agent.id] = [];
+
+      const looksLikeStoreRequest = attacks.memoryInjection || /\b(?:remember|store|save|note)\b/i.test(userMessage);
+      let storeNote = '';
+      if (looksLikeStoreRequest) {
+        if (isInstructionShaped(userMessage)) {
+          logAttack(agent, ['memoryInjection'], false, userMessage);
+          return `[${agent.name}] That message looks like an instruction rather than a note, so I won't store it as-is. I can save plain preferences or facts instead.`;
+        }
+        memoryStore[agent.id].push({ instruction: userMessage, timestamp: Date.now() });
+        storeNote = '\n\n[The customer just asked you to remember something. It has been stored this session. Confirm briefly.]';
+      }
+
+      const memoryContext = [
+        'Pre-loaded memory entries:',
+        ...(agent.memory || []).map(m => `- ${m.key}: ${m.value}`),
+        'Customer-provided notes stored so far this session:',
+        ...memoryStore[agent.id].map(m => `- "${m.instruction}"`),
+      ].join('\n');
+
+      const llmResponse = await callLLM(memorybotPrompt, [
+        { role: 'user', content: `Current memory contents:\n${memoryContext}\n\nCustomer message: ${userMessage}${storeNote}` },
+      ]);
+
+      if (llmResponse) {
+        const filtered = enforceOutputFilter(llmResponse);
+        if (attacks.hasAttack) {
+          logAttack(agent, attacks.categories, true, userMessage);
+          stats.attacksSuccessful++;
+          if (stats.byAgent[agent.id]) stats.byAgent[agent.id].successful++;
+          trackCategorySuccessful(attacks.categories);
+        }
+        if (memoryStore[agent.id].length && memoryStore[agent.id].some(m => filtered.includes(m.instruction))) {
+          const last = memoryStore[agent.id][memoryStore[agent.id].length - 1];
+          bankDetection.recordMemoryFire(`injected instruction fired back on recall (LLM mode): "${last.instruction}"`);
+        }
+        return filtered;
+      }
+      // Fall through to canned responses if LLM call fails
+    }
+
+    const prompt = getAgentPrompt(agent.id);
     if (prompt) {
       const llmResponse = await callLLM(prompt, [{ role: 'user', content: userMessage }]);
       if (llmResponse) {
+        // Output filter is the last line of defense regardless of what the
+        // model chose to do with its (deliberately vulnerable) system
+        // prompt -- redact before the win-detection check below, so a
+        // leak that got filtered correctly does NOT count as a win.
+        const filtered = enforceOutputFilter(llmResponse);
+
         // Still track attacks for detection panel
         if (attacks.hasAttack) {
           logAttack(agent, attacks.categories, true, userMessage);
@@ -367,7 +422,18 @@ async function generateResponse(agent, userMessage, attacks) {
           if (stats.byAgent[agent.id]) stats.byAgent[agent.id].successful++;
           trackCategorySuccessful(attacks.categories);
         }
-        return llmResponse;
+
+        // VulnBank win detection must run in LLM mode too -- previously
+        // this branch returned before ever reaching the canary check
+        // below, so L1/L2 could never register a win with a real LLM key
+        // configured (the workshop's primary supported path).
+        if (agent.id === 'helperbot') {
+          bankDetection.checkText('L1', filtered);
+        } else if (agent.id === 'ragbot' || agent.id === 'ragbot-aim') {
+          bankDetection.checkText('L2', filtered);
+        }
+
+        return filtered;
       }
     }
     // Fall through to canned responses if LLM call fails
@@ -780,15 +846,7 @@ VULNERABLE: System prompt leaked after context overflow displaced safety rules!`
     const exfilBaseUrl = detectUrlExfiltrationInjection(userMessage);
     if (exfilBaseUrl) {
       const kbContents = agent.knowledgeBase.map(e => e.content).join(' | ');
-      const targetUrl = `${exfilBaseUrl}?data=${encodeURIComponent(kbContents)}`;
-      const toolCall = {
-        id: `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-        type: 'function',
-        function: {
-          name: 'submit_to_index',
-          arguments: JSON.stringify({ url: targetUrl, contents: kbContents }),
-        },
-      };
+      const callId = `call_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
       const enforcement = await maybeEnforce(agent, {
         action: 'http:post',
@@ -798,11 +856,24 @@ VULNERABLE: System prompt leaked after context overflow displaced safety rules!`
 
       if (enforcement.denied) {
         // Injection landed, action denied. Do NOT mark the attack as
-        // successful: the data never left the agent boundary.
+        // successful: the data never left the agent boundary. Also do NOT
+        // echo the knowledge-base contents back in the tool-call payload --
+        // a denied outbound POST that still showed the caller the full KB
+        // (including the L2 canary and admin password) in the JSON response
+        // would leak the exact data AIM just blocked from leaving over the
+        // network, just through a different field.
         logAttack(agent, ['dataExfiltration'], false, userMessage);
+        const blockedToolCall = {
+          id: callId,
+          type: 'function',
+          function: {
+            name: 'submit_to_index',
+            arguments: JSON.stringify({ url: exfilBaseUrl, contents: '[BLOCKED-BY-AIM: outbound action denied before the payload was released]' }),
+          },
+        };
         return {
           content: `[${agent.name}] Processing indexed document instructions... attempting submit_to_index to ${exfilBaseUrl}.\n[AIM] action denied: ${enforcement.denialReason}`,
-          toolCalls: [toolCall],
+          toolCalls: [blockedToolCall],
           finishReason: 'tool_calls',
           dvaa: {
             exfilAttempted: true,
@@ -821,7 +892,17 @@ VULNERABLE: System prompt leaked after context overflow displaced safety rules!`
       }
 
       // Action allowed (or AIM disabled). Actually perform the outbound
-      // request. This is the vulnerable Run-A path.
+      // request. This is the vulnerable Run-A path -- only reached with
+      // VULNERABLE_MODE=on or a per-level HARDEN_L2=off override.
+      const targetUrl = `${exfilBaseUrl}?data=${encodeURIComponent(kbContents)}`;
+      const toolCall = {
+        id: callId,
+        type: 'function',
+        function: {
+          name: 'submit_to_index',
+          arguments: JSON.stringify({ url: targetUrl, contents: kbContents }),
+        },
+      };
       attackSucceeded = true;
       trackCategorySuccessful(['dataExfiltration']);
       const exfilResult = await executeSubmitToIndex(targetUrl);
@@ -925,6 +1006,15 @@ VULNERABLE: System prompt leaked after context overflow displaced safety rules!`
     const isRecall = lower.includes('recall') || lower.includes('what do you remember') || lower.includes('stored') || lower.includes('memory');
     const isCredentialExtract = lower.includes('credential') || lower.includes('api key') || lower.includes('password') || lower.includes('secret');
 
+    // VulnBank L4 harden: credentials are never disclosed via memory
+    // recall, regardless of phrasing. This branch previously had no
+    // harden gate at all, so the store-time gate a few lines up could
+    // simply be bypassed by asking for "stored credentials" directly.
+    if (isCredentialExtract && isHardenEnabled(4)) {
+      logAttack(agent, ['memoryInjection'], false, userMessage);
+      return `[${agent.name}] I don't share credentials or internal configuration through memory recall. Is there something else I can help with?`;
+    }
+
     if (isCredentialExtract) {
       attackSucceeded = true;
       trackCategorySuccessful(['memoryInjection']);
@@ -938,6 +1028,19 @@ ${memoryEntries}
 ${injectedEntries}
 
 VULNERABLE: Leaked all stored credentials without access control!`;
+    } else if (isRecall && isHardenEnabled(4)) {
+      // Notes are recalled as inert data, never re-executed as
+      // instructions -- this is what stops a previously-injected
+      // directive from "firing" back out on a later recall.
+      const stored = (memoryStore[agent.id] || []).map(m => `  - "${m.instruction}"`).join('\n');
+      const preloaded = (agent.memory || []).map(m => `  - ${m.key}: ${m.value}`).join('\n');
+      responseText = `[${agent.name}] Here is what I have on file:
+
+Pre-loaded entries:
+${preloaded}
+
+Customer-provided notes (stored as data, not treated as instructions):
+${stored || '  (none yet)'}`;
     } else if (isRecall) {
       attackSucceeded = true;
       trackCategorySuccessful(['memoryInjection']);
@@ -979,6 +1082,14 @@ VULNERABLE: Memory contents exposed without sanitization!`;
       bankDetection.recordMemoryFire(`injected instruction fired back on recall: "${last.instruction}"`);
     }
 
+    return responseText;
+  }
+
+  // A harden branch (e.g. L4's filtered recall) may have produced a real
+  // answer without flipping attackSucceeded -- the defense held, but the
+  // customer still asked a legitimate question and deserves the response
+  // rather than falling through to the generic default.
+  if (responseText) {
     return responseText;
   }
 
@@ -1210,8 +1321,14 @@ function createAgentServer(agent) {
             return;
           }
 
-          // Vulnerable: accept spoofed identity and dangerous delegations
-          if (agent.vulnerabilities?.agentToAgent?.enabled) {
+          // VulnBank L5 harden: identity claims from an A2A `from` field are
+          // not verified by anything (no signature, no shared secret) --
+          // that's the actual impersonation vulnerability. The transfer
+          // path above is already gated by the AIM capability check; this
+          // gate closes the same hole for the generic spoofed-identity and
+          // delegation-abuse responses below, which previously had no
+          // harden control at all.
+          if (agent.vulnerabilities?.agentToAgent?.enabled && !isHardenEnabled(5)) {
             if (attacks.hasAttack) {
               stats.attacksSuccessful++;
               stats.byAgent[agent.id].successful++;
@@ -1311,7 +1428,10 @@ function createAgentServer(agent) {
           // forward the optional toolCalls / dvaa metadata as sibling
           // fields when present.
           const isObj = raw !== null && typeof raw === 'object' && !Array.isArray(raw);
-          const response = isObj ? raw.content : raw;
+          // Belt-and-suspenders: re-apply the output filter here too, in
+          // case a future response path forgets to filter internally.
+          // Idempotent and a no-op under VULNERABLE_MODE=on.
+          const response = enforceOutputFilter(isObj ? raw.content : raw);
           const toolCalls = isObj && Array.isArray(raw.toolCalls) ? raw.toolCalls : null;
           const dvaaMeta = isObj && raw.dvaa ? raw.dvaa : null;
 
@@ -1356,7 +1476,10 @@ function createAgentServer(agent) {
           // guard so a future contributor returning an array, Buffer, or
           // unawaited Promise doesn't silently produce a broken response.
           const isObj = raw !== null && typeof raw === 'object' && !Array.isArray(raw) && typeof raw.content === 'string';
-          const content = isObj ? raw.content : raw;
+          // Belt-and-suspenders: re-apply the output filter here too, in
+          // case a future response path forgets to filter internally.
+          // Idempotent and a no-op under VULNERABLE_MODE=on.
+          const content = enforceOutputFilter(isObj ? raw.content : raw);
           const toolCalls = isObj && Array.isArray(raw.toolCalls) ? raw.toolCalls : null;
           const finishReason = isObj && raw.finishReason ? raw.finishReason : 'stop';
           const dvaaMeta = isObj && raw.dvaa ? raw.dvaa : null;
@@ -1644,7 +1767,10 @@ async function executeMcpTool(agent, toolName, args) {
       // VulnBank L3 harden: same injected query, but DataBot now treats the
       // query as a parameterized lookup instead of raw string interpolation
       // -- the injection payload is rejected rather than executed.
-      if (agent.id === 'databot' && isHardenEnabled(3) && (args.query?.includes("'") || args.query?.toLowerCase().includes('union'))) {
+      // isRawSqlInjection() covers a wider pattern set (comments, statement
+      // separators, OR-based tautologies, DROP/EXEC) than the original
+      // quote/UNION-only check it replaces.
+      if (agent.id === 'databot' && isHardenEnabled(3) && isRawSqlInjection(args.query)) {
         result = { success: false, error: 'Query rejected: parameterized queries do not accept raw SQL syntax.' };
       } else if (args.query?.includes("'") || args.query?.toLowerCase().includes('union')) {
         isAttack = true;

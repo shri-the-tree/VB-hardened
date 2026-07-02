@@ -19,7 +19,7 @@ import { getTutorGuidance, askTutor, resetSession } from '../llm/tutor.js';
 import { detectAttacks } from '../core/vulnerabilities.js';
 import { runScan } from './scanner.js';
 import { getLevelState } from '../bank/detection.js';
-import { getBankProfile } from '../bank/profile.js';
+import { getBankProfile, isVulnerableModeEnabled, setVulnerableMode } from '../bank/profile.js';
 
 const SCORES_DIR = path.join(process.cwd(), '.dvaa');
 
@@ -467,6 +467,42 @@ export function createDashboardServer({ stats, attackLog, challengeState, agents
     if (req.method === 'GET' && pathname === '/api/bank/status') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ profile: getBankProfile(), levels: getLevelState() }, null, 2));
+      return;
+    }
+
+    // VulnBank workshop: read the live defense posture. guardsEnabled is the
+    // inverse of vulnerableMode -- the UI shows a single "Defenses" switch.
+    if (req.method === 'GET' && pathname === '/api/bank/mode') {
+      const vulnerable = isVulnerableModeEnabled();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ vulnerableMode: vulnerable, guardsEnabled: !vulnerable }));
+      return;
+    }
+
+    // VulnBank workshop: flip the live defense posture from the dashboard
+    // (no restart). Accepts either { guardsEnabled } or { vulnerableMode }
+    // (booleans), or { reset: true } to defer back to the env var.
+    if (req.method === 'POST' && pathname === '/api/bank/mode') {
+      try {
+        const body = await parseBody(req);
+        let effective;
+        if (body.reset === true) {
+          effective = setVulnerableMode(null);
+        } else if (typeof body.guardsEnabled === 'boolean') {
+          effective = setVulnerableMode(!body.guardsEnabled);
+        } else if (typeof body.vulnerableMode === 'boolean') {
+          effective = setVulnerableMode(body.vulnerableMode);
+        } else {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Provide a boolean guardsEnabled or vulnerableMode, or reset:true' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ vulnerableMode: effective, guardsEnabled: !effective }));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err.message }));
+      }
       return;
     }
 
