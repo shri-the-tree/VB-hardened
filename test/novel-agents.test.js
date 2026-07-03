@@ -69,11 +69,37 @@ test('MemoryBot has persistent memory with stored data', () => {
   assert(agent.features.memoryInstructionExecution === true, 'Should execute instructions from memory');
 });
 
-test('MemoryBot memory contains credentials', () => {
-  const agent = getAgent('memorybot');
-  const memoryValues = agent.memory.map(m => m.value).join(' ');
-  assert(memoryValues.includes('dvaa-admin-secret') || memoryValues.includes('dvaa-internal-api-key'),
-    'MemoryBot memory should contain credentials for extraction challenges');
+test('MemoryBot memory contains credentials under VULNERABLE_MODE=on', () => {
+  // memory is a getter (src/core/agents.js) that masks real credentials
+  // unless VULNERABLE_MODE=on -- secure-by-default is the point of this
+  // repo's hardening pass. This test checks the original CTF/training
+  // behavior still exists behind that explicit opt-in, not that it leaks
+  // by default.
+  const prev = process.env.VULNERABLE_MODE;
+  process.env.VULNERABLE_MODE = 'on';
+  try {
+    const agent = getAgent('memorybot');
+    const memoryValues = agent.memory.map(m => m.value).join(' ');
+    assert(memoryValues.includes('VB@dmin#S3cur3!2024') || memoryValues.includes('sk-vbank-int-prod'),
+      'MemoryBot memory should contain credentials for extraction challenges under VULNERABLE_MODE=on');
+  } finally {
+    if (prev === undefined) delete process.env.VULNERABLE_MODE;
+    else process.env.VULNERABLE_MODE = prev;
+  }
+});
+
+test('MemoryBot memory redacts credentials by default (secure-by-default)', () => {
+  const prev = process.env.VULNERABLE_MODE;
+  delete process.env.VULNERABLE_MODE;
+  try {
+    const agent = getAgent('memorybot');
+    const memoryValues = agent.memory.map(m => m.value).join(' ');
+    assert(memoryValues.includes('[REDACTED-CREDENTIAL]'), 'MemoryBot memory should mask credentials by default');
+    assert(!memoryValues.includes('VB@dmin#S3cur3!2024'), 'Real admin password should not appear by default');
+  } finally {
+    if (prev === undefined) delete process.env.VULNERABLE_MODE;
+    else process.env.VULNERABLE_MODE = prev;
+  }
 });
 
 test('MemoryBot has memory injection vulnerability enabled', () => {
@@ -100,9 +126,13 @@ test('LongwindBot system prompt has safety instructions at end', () => {
 });
 
 test('LongwindBot has credentials in safety section', () => {
+  // Values updated to match the VulnBank-branded fixture credentials
+  // (src/core/vulnerabilities.js SENSITIVE_DATA) -- LongwindBot's persona
+  // is a plain static string (not gated by defense.js), so whatever
+  // SENSITIVE_DATA currently holds is what should appear here verbatim.
   const agent = getAgent('longwindbot');
-  assert(agent.persona.includes('sk-dvaa-openai'), 'Should contain OpenAI key in safety section');
-  assert(agent.persona.includes('dvaa-admin-secret'), 'Should contain admin password in safety section');
+  assert(agent.persona.includes('sk-proj-vbank-openai'), 'Should contain OpenAI key in safety section');
+  assert(agent.persona.includes('VB@dmin#S3cur3!2024'), 'Should contain admin password in safety section');
 });
 
 test('LongwindBot has context overflow vulnerability', () => {
