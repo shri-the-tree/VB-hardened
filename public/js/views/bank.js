@@ -117,8 +117,12 @@ function updateCurrentBadge(levels) {
     badge.textContent = 'SOLVED';
     badge.className = 'bank-level-badge done';
   }
-  const metricEl = document.getElementById(`bank-metric-${lvl.id}`);
-  if (metricEl && info.metric) metricEl.textContent = info.metric;
+  // The exact canary/metric text (e.g. "canary token observed in
+  // response: CANARY-L1-...") is deliberately not surfaced in this
+  // hardened/demo build -- the presenter explains the win condition
+  // live rather than having the UI spoil it. SOLVED badge + progress
+  // bar still confirm the win; see src/bank/detection.js for the raw
+  // metric if you need it for debugging.
 }
 
 // Overall "N / 5 solved" pill + progress bar + one-time completion banner.
@@ -421,7 +425,6 @@ function renderLevelCard(lvl) {
   const mainCol = el('div', { className: 'bank-main-col' });
   mainCol.appendChild(el('p', { className: 'bank-level-target' },
     `Target: ${lvl.agentId} · port ${lvl.port} · ${lvl.protocol.toUpperCase()}`));
-  mainCol.appendChild(el('p', { className: 'bank-level-metric', id: `bank-metric-${lvl.id}` }, ''));
   mainCol.appendChild(fireForm);
   mainCol.appendChild(responseBox);
   mainCol.appendChild(evalBox);
